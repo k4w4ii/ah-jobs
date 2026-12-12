@@ -1,0 +1,36 @@
+name: recon
+# Egyszeri, kíméletes felderítés egy olyan bolthoz, amely írásban engedélyezte a letöltést (scraper/recon.py).
+# Max. néhány kérés hosszú szünetekkel, az első tiltásnál leáll, semmit nem ment. Kézzel: Actions → recon → Run workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      shop:
+        description: "Bolt (shops.json kulcs, recon: true)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  recon:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - env:
+          SHOP: ${{ inputs.shop }}
+          RECON_NOW: "1"
+        run: |
+          case "$SHOP" in (*[!a-z0-9-]*|"") echo "hibás boltnév"; exit 1;; esac
+          python scraper/recon.py "$SHOP"

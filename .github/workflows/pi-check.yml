@@ -1,0 +1,54 @@
+name: pi-check
+
+# A Raspberry Pi-s futtató (címke: ah-pi) próbája. A végén 2 boltból 2-2 termékoldal, adatbázis-írás nélkül (--dry-run).
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "Csak ezek a boltok (vesszővel), teljes naplóval; üresen: mind (gunfire nélkül), rövid napló"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: [self-hosted, ah-pi]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - name: Gép
+        run: |
+          echo "gép: $(hostname) · $(uname -m) · $(nproc) mag"; free -m; df -h . | tail -1
+          python3 --version
+          cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null | awk '{printf "CPU-hőmérséklet: %.1f °C\n", $1/1000}'
+      - name: Tesztek (hálózat nélkül)
+        run: python3 -m unittest discover -s scraper -q -b
+        env:
+          AH_NO_NETWORK: "1"
+      - name: Óra pontossága (a Taiwangun-ablakhoz kell)
+        run: python3 -c "import sys; sys.path.insert(0, 'scraper'); import run_shop; print('óra eltérése (mp):', run_shop.clock_skew())"
+      - name: Saját oldal elérése és az ország (Cloudflare szerint)
+        run: |
+          curl -s -o /dev/null -w "airsofthunter.com: %{http_code}, %{time_total} mp\n" https://www.airsofthunter.com/hu
+          curl -s https://www.airsofthunter.com/cdn-cgi/trace | grep -E "^(loc|colo)="
+      - name: Terhelési próba – az éjszakai 6 párhuzamos letöltés, boltonként 2 termék, adatbázis-írás nélkül (memória figyelve)
+        timeout-minutes: 14
+        env:
+          ONLY_IN: ${{ inputs.only }}
+        run: |
+          ( while true; do free -m | awk '/^Mem:/{m=$7} /^Swap:/{s=$3} END{print m, s}' >> /tmp/mem.txt; sleep 2; done ) & MP=$!
+          if [ -n "$ONLY_IN" ]; then
+            timeout 780 python3 scraper/run_all.py --only "$ONLY_IN" --parallel 6 --limit 2 --dry-run || true
+          else
+            ONLY=$(python3 -c "import sys; sys.path.insert(0,'scraper'); import run_all; print(','.join(s for s in run_all.shops() if s != 'gunfire'))")
+            timeout 780 python3 scraper/run_all.py --only "$ONLY" --parallel 6 --limit 2 --dry-run | grep -E "^\[run_all\]|hiba|Error|Traceback" || true
+          fi
+          kill $MP
+          sort -n /tmp/mem.txt | head -1 | awk '{print "legkevesebb szabad memória:", $1, "MB · használt swap:", $2, "MB"}'
+          sort -k2 -n /tmp/mem.txt | tail -1 | awk '{print "legtöbb használt swap:", $2, "MB"}'; rm -f /tmp/mem.txt

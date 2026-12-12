@@ -1,0 +1,111 @@
+name: agreement-scrape
+
+# Megállapodásos boltok (Taiwangun, 2026-11-30-i e-mail) külön futása, hogy az időablak elején induljon:
+# a Worker cron 01:03 UTC-kor (= 02:03 CET, egész évben, mert a fix CET óra köt) indítja; a letöltő kérés nélkül vár
+# 02:05 CET-ig, az utolsó kérés legkésőbb 05:39:30-kor indul (shops.json: window 02:05–05:40, margin 30 mp).
+# A GitHub-ütemezés csak tartalék (késhet); a kettős futást a concurrency + a napi egy futás szabálya (run_shop) zárja ki.
+on:
+  schedule:
+    - cron: "25 1 * * *"
+  workflow_dispatch:
+    inputs:
+      where:
+        description: "auto = a scraper/runner.json szerint (Pi vagy GitHub); github = mindenképp a GitHub-gépeken"
+        required: false
+        default: auto
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: agreement-scrape
+  cancel-in-progress: false
+
+env:
+  PYTHONUNBUFFERED: "1"
+  D1_API_URL: ${{ vars.D1_API_URL }}
+  D1_API_TOKEN: ${{ secrets.D1_API_TOKEN }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      agreement: ${{ steps.list.outputs.agreement }}
+      pi: ${{ steps.list.outputs.pi }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - run: python -m unittest discover -s scraper -q
+        env:
+          AH_NO_NETWORK: "1"
+      - id: list
+        env:
+          WHERE: ${{ inputs.where || 'auto' }}
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          d = json.load(open("scraper/shops.json", encoding="utf-8"))
+          print("agreement=" + json.dumps([k for k, v in d.items() if isinstance(v, dict) and v.get("enabled", True)
+                                           and v.get("agreement")]))
+          pi = json.load(open("scraper/runner.json", encoding="utf-8")).get("pi") and os.environ.get("WHERE") != "github"
+          print("pi=" + ("true" if pi else "false"))
+          PY
+
+  # Ha a Raspberry Pi 30 percen belül nem veszi át a munkát (ki van kapcsolva / nincs net), a GitHub-gépeken indul újra.
+  pi-watchdog:
+    needs: plan
+    if: needs.plan.outputs.pi == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          JOB: "scrape ("
+          WF: "agreement-scrape.yml"
+        run: |
+          for i in $(seq 1 30); do
+            st=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" \
+                   --jq "[.jobs[] | select(.name | startswith(\"$JOB\")) | .status] | join(\",\")")
+            echo "Pi-job állapota: ${st:-még nincs}"
+            case "$st" in *in_progress*|*completed*) echo "A Pi átvette."; exit 0 ;; esac
+            sleep 60
+          done
+          echo "A Pi 30 perc alatt sem vette át – a GitHub-gépeken indul újra"
+          gh workflow run "$WF" -R "$GITHUB_REPOSITORY" --ref main -f where=github
+          gh run cancel "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY"
+
+  scrape:
+    needs: plan
+    if: needs.plan.outputs.agreement != '[]' && needs.plan.outputs.agreement != ''
+    runs-on: ${{ needs.plan.outputs.pi == 'true' && fromJSON('["self-hosted","ah-pi"]') || 'ubuntu-latest' }}
+    timeout-minutes: 300
+    env:
+      SCRAPE_BUDGET_MIN: "270"
+      AH_WINDOW_WAIT_S: "1800"       # legfeljebb 30 percet vár az ablak nyitásáig
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        shop: ${{ fromJSON(needs.plan.outputs.agreement) }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        if: needs.plan.outputs.pi != 'true'          # a Pi-n a rendszer Pythonja fut
+        with: { python-version: "3.12" }
+      - env:
+          SHOP: ${{ matrix.shop }}
+        run: python3 scraper/run_shop.py "$SHOP"

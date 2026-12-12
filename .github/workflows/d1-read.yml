@@ -1,0 +1,38 @@
+name: d1-read
+# Csak olvasó lekérdezés a D1-en (scraper/run_sql.py --readonly): csak SELECT, személyes adat (alerts, feedback) nélkül.
+# Nem vár a napi futásra és nem indít újrapárosítást. Kézzel: Actions → d1-read → fájlnév (d1/....sql).
+on:
+  workflow_dispatch:
+    inputs:
+      file:
+        description: "SQL-fájl (d1/....sql), csak SELECT"
+        required: true
+        type: string
+      dump:
+        description: "Minden eredménysor a naplóba (JSON), pl. adatkivonathoz"
+        required: false
+        default: "no"
+permissions:
+  contents: read
+env:
+  PYTHONUNBUFFERED: "1"
+  D1_API_URL: ${{ vars.D1_API_URL }}
+  D1_API_TOKEN: ${{ secrets.D1_API_TOKEN }}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - env:
+          SQL_FILE: ${{ inputs.file }}
+          DUMP: ${{ inputs.dump }}
+        run: |
+          if [ "$DUMP" = "yes" ]; then python scraper/run_sql.py "$SQL_FILE" --readonly --dump
+          else python scraper/run_sql.py "$SQL_FILE" --readonly; fi

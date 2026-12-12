@@ -1,0 +1,544 @@
+name: daily-scrape
+
+on:
+  # Fő indítás: a Cloudflare Worker időzítője 02:17 UTC-kor pontosan elindítja (web/custom-worker.js, GH_TOKEN).
+  # Ez a GitHub-ütemezés csak tartalék: ha aznap még nem futott (a GitHub-időzítő órákat késhet), elindul.
+  schedule:
+    - cron: "47 6 * * *"
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Max termék / bolt (teszthez)"
+        required: false
+        type: number
+      only:
+        description: "Csak ezek a boltok (vesszővel, pl. gunshot,airsoft-legends); üresen: mind"
+        required: false
+        default: ""
+      where:
+        description: "auto = a scraper/runner.json szerint (Pi vagy GitHub); github = mindenképp a GitHub-gépeken"
+        required: false
+        default: auto
+
+# a GITHUB_TOKEN csak olvashat (a scraper nem ír a repóba); actions: read a tartalék-ellenőrzéshez
+permissions:
+  contents: read
+  actions: read
+
+# a kézi újrapárosítás (rematch) megvárja, amíg ez fut, és fordítva
+concurrency:
+  group: airsofthunter-db
+  cancel-in-progress: false
+
+env:
+  PYTHONUNBUFFERED: "1"       # a napló azonnal látszik (nem pufferelve)
+  # Cloudflare D1 (a weboldal titkos /api/db végpontján át)
+  D1_API_URL: ${{ vars.D1_API_URL }}
+  D1_API_TOKEN: ${{ secrets.D1_API_TOKEN }}
+
+jobs:
+  # tartalék indításnál: ha az elmúlt 22 órában már indult napi futás, ez kimarad
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      go: ${{ steps.check.outputs.go }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" != "schedule" ]; then echo "go=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          since=$(date -u -d '-22 hours' +%Y-%m-%dT%H:%M:%SZ)
+          n=$(gh run list -R "$GITHUB_REPOSITORY" --workflow daily-scrape.yml --created ">=$since" --limit 20 \
+                --json databaseId --jq "[.[] | select(.databaseId != $GITHUB_RUN_ID)] | length")
+          if [ "${n:-0}" -gt 0 ]; then echo "Ma már futott – a tartalék indítás kimarad."; echo "go=false" >> "$GITHUB_OUTPUT"
+          else echo "go=true" >> "$GITHUB_OUTPUT"; fi
+
+  rates:
+    needs: gate
+    if: needs.gate.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - run: python scraper/mnb_rates.py
+
+  # a boltlista a scraper/shops.json-ból jön (a letiltott boltok nem indulnak el); a tesztek a gyűjtés ELŐTT futnak
+  plan:
+    needs: gate
+    if: needs.gate.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      shops: ${{ steps.list.outputs.shops }}
+      agreement: ${{ steps.list.outputs.agreement }}
+      recon: ${{ steps.list.outputs.recon }}
+      pi: ${{ steps.list.outputs.pi }}
+      gh_shops: ${{ steps.list.outputs.gh_shops }}
+      pi_shops: ${{ steps.list.outputs.pi_shops }}
+      gh_groups: ${{ steps.list.outputs.gh_groups }}
+      gh_parallel: ${{ steps.list.outputs.gh_parallel }}
+      gh_max_parallel: ${{ steps.list.outputs.gh_max_parallel }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - run: python -m unittest discover -s scraper -q -b
+        env:
+          AH_NO_NETWORK: "1"        # a tesztek 03:17-kor, a Taiwangun-ablakban futnak: hálózat tiltva
+      - id: list
+        env:
+          WHERE: ${{ inputs.where || 'auto' }}
+          ONLY: ${{ inputs.only }}
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          d = json.load(open("scraper/shops.json", encoding="utf-8"))
+          on = {k: v for k, v in d.items() if isinstance(v, dict) and v.get("enabled", True)}
+          only = {x.strip() for x in os.environ.get("ONLY", "").split(",") if x.strip()}
+          if only:                                  # kézi indítás néhány boltra: megállapodásos bolt így sem indulhat
+              on = {k: v for k, v in on.items() if k in only and not v.get("agreement")}
+          # írásos megállapodásos boltok (pl. Taiwangun): külön job, hogy ne várjanak sorra a többi mögött (02–06 CET ablak)
+          print("shops=" + json.dumps([k for k, v in on.items() if not v.get("agreement")]))
+          pi = json.load(open("scraper/runner.json", encoding="utf-8")).get("pi") and os.environ.get("WHERE") != "github"
+          print("pi=" + ("true" if pi else "false"))
+          # boltonként: "runner": "github" = mindig a GitHub-gépeken (a Pi éjszakai ideje véges); a többi a Pi-n, ha az be van kapcsolva
+          shops = [k for k, v in on.items() if not v.get("agreement")]
+          gh = [k for k in shops if not pi or on[k].get("runner") == "github"]
+          print("gh_shops=" + json.dumps(gh))
+          # 2026-12-11: runner.json "gh_group" = ennyi bolt fut egy GitHub-jobban párhuzamosan (run_all; a letöltés hálózati
+          # várakozás, a gép üresjáratban van). 1 = a régi működés: boltonként egy job. A csoportok a mért futásidő szerint
+          # kiegyenlítve (a leghosszabbak külön csoportba).
+          g = max(1, int(json.load(open("scraper/runner.json", encoding="utf-8")).get("gh_group", 1)))
+          n = max(1, -(-len(gh) // g))
+          groups = [[] for _ in range(n)]
+          for i, k in enumerate(gh):
+              groups[i % n].append(k)
+          print("gh_groups=" + json.dumps([",".join(x) for x in groups if x]))
+          print(f"gh_parallel={g}")
+          print(f"gh_max_parallel={6 if g == 1 else min(20, n)}")
+          print("pi_shops=" + json.dumps([k for k in shops if k not in gh]))
+          print("agreement=" + json.dumps([k for k, v in on.items() if v.get("agreement")]))
+          # egyszeri, kíméletes felderítés engedélyt adott, még be nem állított boltnál (scraper/recon.py, nem ment semmit)
+          import datetime
+          today = datetime.date.today().isoformat()
+          print("recon=" + json.dumps([k for k, v in d.items() if isinstance(v, dict) and v.get("recon") and v.get("agreement")
+                                       and today <= v.get("recon_until", "0000")]))
+          PY
+
+  scrape:
+    needs: [rates, plan]
+    if: needs.plan.outputs.gh_shops != '[]' && needs.plan.outputs.gh_shops != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 330          # GitHub max. 360; a scraper 300 perc után magától leáll és ment
+    env:
+      SCRAPE_BUDGET_MIN: "300"
+    strategy:
+      fail-fast: false           # egy bolt hibája ne állítsa le a többit
+      max-parallel: ${{ fromJSON(needs.plan.outputs.gh_max_parallel || '6') }}   # csoportos módban minden csoport egyszerre
+      matrix:
+        shop: ${{ fromJSON(needs.plan.outputs.gh_groups || needs.plan.outputs.gh_shops) }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      # a kézi „limit” érték környezeti változóként megy át, nem kerül közvetlenül a parancssorba
+      - run: echo "| bolt | ajánlat | új | hiba | első hiba |" >> "$GITHUB_STEP_SUMMARY"; echo "|---|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+      - env:
+          SHOP: ${{ matrix.shop }}
+          LIMIT: ${{ inputs.limit }}
+          GH_PARALLEL: ${{ needs.plan.outputs.gh_parallel || '1' }}
+        run: |
+          if [ -n "$LIMIT" ] && [ "$LIMIT" != "0" ]; then
+            case "$LIMIT" in (*[!0-9]*) echo "hibás limit"; exit 1;; esac
+            python scraper/run_all.py --parallel "$GH_PARALLEL" --only "$SHOP" --limit "$LIMIT"
+          else
+            python scraper/run_all.py --parallel "$GH_PARALLEL" --only "$SHOP"
+          fi
+
+  # megállapodásos boltok: saját job, egyszerre csak egy, azonnal indul (a szabályokat a scraper/fetcher.py StrictFetcher tartatja be)
+  # Ha a Raspberry Pi 30 percen belül nem veszi át a munkát (ki van kapcsolva / nincs net), a GitHub-gépeken indul újra.
+  pi-watchdog:
+    needs: plan
+    if: needs.plan.outputs.pi == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          JOB: "scrape-pi"
+          ONLY: ${{ inputs.only }}
+          WF: "daily-scrape.yml"
+        run: |
+          for i in $(seq 1 30); do
+            st=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" \
+                   --jq "[.jobs[] | select(.name | startswith(\"$JOB\")) | .status] | join(\",\")")
+            echo "Pi-job állapota: ${st:-még nincs}"
+            case "$st" in *in_progress*|*completed*) echo "A Pi átvette."; exit 0 ;; esac
+            sleep 60
+          done
+          echo "A Pi 30 perc alatt sem vette át – a GitHub-gépeken indul újra"
+          gh workflow run "$WF" -R "$GITHUB_REPOSITORY" --ref main -f where=github -f only="$ONLY"
+          gh run cancel "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY"
+
+  scrape-pi:                   # ugyanaz a Raspberry Pi-n (scraper/runner.json: pi=true), egy jobban, párhuzamosan
+    needs: [rates, plan]
+    if: needs.plan.outputs.pi == 'true' && needs.plan.outputs.pi_shops != '[]'
+    runs-on: [self-hosted, ah-pi]
+    timeout-minutes: 600
+    env:
+      SCRAPE_BUDGET_MIN: "300"
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - env:
+          SHOPS: ${{ needs.plan.outputs.pi_shops }}
+        run: python3 scraper/run_all.py --parallel 6 --only "$(python3 -c 'import json,os; print(",".join(json.loads(os.environ["SHOPS"])))')"
+
+  recon:
+    needs: [plan]
+    if: needs.plan.outputs.recon != '[]' && needs.plan.outputs.recon != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        shop: ${{ fromJSON(needs.plan.outputs.recon) }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - env:
+          SHOP: ${{ matrix.shop }}
+        run: python scraper/recon.py "$SHOP"
+
+  # a végén: jellemző-audit (BB-súly, gáz, rugó...), a leválasztott ajánlatok újrapárosítása,
+  # névegységesítés és a weboldal frissítése (scraper/rematch.py)
+  refresh:
+    needs: [gate, scrape, scrape-pi]
+    if: always() && needs.gate.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Megvárja a megállapodásos (Taiwangun) letöltést, hogy a mai adata is bekerüljön (legfeljebb 60 perc)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          since=$(date -u -d '-8 hours' +%Y-%m-%dT%H:%M:%SZ)
+          for i in $(seq 1 60); do
+            n=$(gh run list -R "$GITHUB_REPOSITORY" --workflow agreement-scrape.yml --created ">=$since" --limit 10 \
+                  --json status --jq '[.[] | select(.status != "completed")] | length')
+            [ "${n:-0}" -eq 0 ] && { echo "nincs futó megállapodásos letöltés"; exit 0; }
+            echo "még fut ($n) – várok"; sleep 60
+          done
+          echo "60 perc után sem végzett – megyünk tovább (holnap bekerül)"
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - name: Tesztek (hibás besoroló kód soha nem ír az adatbázisba)
+        run: python -m unittest discover -s scraper -q -b
+      - name: AI-ellenőrzés, javaslat-mód (Gemini, csak az új termékek; az oldalt nem írja át; kulcs nélkül kihagyja)
+        continue-on-error: true
+        timeout-minutes: 15
+        run: python scraper/ai_review.py
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          AI_MAX_REQUESTS: "10"
+          AI_BATCH: "50"
+          AI_TIME_BUDGET: "720"       # 12 perc: a lépés 15 perces korlátja előtt magától, mentve áll le
+      - id: rematch
+        continue-on-error: true       # 2026-12-11: hibánál a „resume” lépés folytatja; ha az is elbukik, a job hibás
+        run: python scraper/rematch.py
+        env:
+          D1_PACE: "0.3"              # 2026-12-09: D1-kímélet (kérésidő 30%-a szünet) + kérésidő-összesítő a naplóban
+          D1_TRACE: "1"
+          CATALOG_FIX: "on"           # 2026-12-10: változatütközés-javítás (dry-run + mentés után); visszavonás: catalog-fix workflow
+          CATALOG_FIX_MAX: "100"      # első kötegek: 100; ellenőrzés után emelhető
+      # 2026-12-08: ha a rematch (pl. az összesítő) elszáll, a párosítás eredménye már az adatbázisban van – egy második,
+      # párosítás nélküli kísérlet újraépíti az összesítőt, az akciókat és az adatverziót (a régi összesítés addig marad)
+      # 2026-12-11: a rematch folytatható (meta.rematch_progress, futás-azonosító = GITHUB_RUN_ID): a második indítás a kész
+      # lépéseket (pl. a katalógus-köteget, az összevonásokat) kihagyja, a párosítást a még függő ajánlatokkal folytatja
+      - id: resume
+        name: Folytatás – a rematch a megszakadt lépéstől (2 perc szünet után, erősebb D1-kímélettel)
+        if: steps.rematch.outcome == 'failure'
+        timeout-minutes: 90
+        run: sleep 120 && python scraper/rematch.py
+        env:
+          D1_PACE: "0.6"
+          D1_TRACE: "1"
+          CATALOG_FIX: "on"
+          CATALOG_FIX_MAX: "100"
+      - id: retry
+        name: Tartalék – csak újraépítés (összesítő, akciók, adatverzió), párosítás nélkül
+        if: failure() && steps.resume.outcome == 'failure'
+        timeout-minutes: 40
+        run: python scraper/rebuild_only.py summary,deals,version
+        env:
+          D1_PACE: "0.3"
+      - name: Ár- és készletfigyelő e-mailek (kulcs nélkül kihagyja; hiba esetén is továbbmegy)
+        if: always() && (steps.rematch.outcome == 'success' || steps.resume.outcome == 'success' || steps.retry.outcome == 'success')
+        continue-on-error: true
+        timeout-minutes: 10
+        run: python scraper/alerts.py
+        env:
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          BREVO_API_KEY: ${{ secrets.BREVO_API_KEY }}
+          MAIL_FROM: ${{ vars.MAIL_FROM }}
+      # 2026-12-08: ÁRNYÉK-mérés – hibrid (BM25 + e5, termékenként 4) jelöltkeresés. Csak olvas, semmit nem von össze;
+      # az éles párosítás (rematch, CANDIDATES alapértéke: token) változatlan. e5 csak itt, GitHub-gépen (a Pi-n soha).
+      # Hiba / időtúllépés: a lépés kimarad, a futás sikeres marad. Kikapcsolás: vars.SHADOW_CANDIDATES = off.
+      # 2026-12-09: külön visszaállítás / mentés – az actions/cache csak sikeres jobnál mentett, így a rematch-hiba
+      # miatt az első éjszaka e5-vektorai elvesztek; a mentés most a job eredményétől függetlenül lefut
+      - name: Árnyék-mérés – modell és csomag-gyorsítótár
+        id: shadow_deps
+        if: always() && vars.SHADOW_CANDIDATES != 'off' && (steps.rematch.outcome == 'success' || steps.resume.outcome == 'success' || steps.retry.outcome == 'success')
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.cache/huggingface
+          key: e5-deps-v1-py312-st331
+      - name: Árnyék-mérés – e5 vektor-gyorsítótár (inkrementális)
+        if: always() && vars.SHADOW_CANDIDATES != 'off' && (steps.rematch.outcome == 'success' || steps.resume.outcome == 'success' || steps.retry.outcome == 'success')
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/e5
+          key: e5-names-v1-${{ github.run_id }}
+          restore-keys: e5-names-v1-
+      - name: Árnyék-mérés – hibrid jelöltkeresés (csak olvas)
+        if: always() && vars.SHADOW_CANDIDATES != 'off' && (steps.rematch.outcome == 'success' || steps.resume.outcome == 'success' || steps.retry.outcome == 'success')
+        continue-on-error: true
+        timeout-minutes: 30
+        env:
+          E5_CACHE: .cache/e5/names.npz
+          HYBRID_K: "4"
+          HYBRID_BUDGET_S: "1200"
+          SHADOW_C2_MIN: "0.45"       # 2026-12-09: a Gemini-árnyék (shadow-ai job) bemenete: shadow_parok.json.gz
+          SHADOW_C2_MAX: "20000"
+        run: |
+          start=$(date +%s)
+          python -m venv /tmp/e5 && /tmp/e5/bin/pip install -q --upgrade pip
+          /tmp/e5/bin/pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          /tmp/e5/bin/pip install -q "sentence-transformers==3.3.1"
+          echo "[shadow] telepítés: $(( $(date +%s) - start )) mp"
+          /usr/bin/time -v /tmp/e5/bin/python scraper/shadow_candidates.py 2> shadow_time.txt || { tail -30 shadow_time.txt; exit 1; }
+          grep -E "Maximum resident|Elapsed \(wall" shadow_time.txt | sed 's/^\s*/[shadow] /'
+      - name: Árnyék-mérés – csomag-gyorsítótár mentése (csak ha még nincs)
+        if: always() && vars.SHADOW_CANDIDATES != 'off' && steps.shadow_deps.outcome == 'success' && steps.shadow_deps.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.cache/huggingface
+          key: e5-deps-v1-py312-st331
+      - name: Árnyék-mérés – e5 vektor-gyorsítótár mentése
+        if: always() && vars.SHADOW_CANDIDATES != 'off' && hashFiles('.cache/e5/names.npz') != ''
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/e5
+          key: e5-names-v1-${{ github.run_id }}
+      - name: jelszavas zip (minoseg)
+        if: always()
+        continue-on-error: true
+        env:
+          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
+        run: |
+          files=$(ls minoseg.csv ai_javaslatok.csv shadow_osszesito.json shadow_uj_osszevonasok.csv shadow_uj_bizonytalan.csv 2>/dev/null || true)
+          if [ -n "$files" ]; then 7z a -tzip -mem=ZipCrypto -p"$ARTIFACT_PASSWORD" minoseg.zip $files >/dev/null; fi
+      - uses: actions/upload-artifact@v4       # minőség-őr: javított és ellenőrizendő termékek listája
+        continue-on-error: true      # a GitHub tárhelye néha hibázik: a CSV nem kritikus, a futás ettől még sikeres
+        timeout-minutes: 3
+        if: always()
+        with:
+          name: minoseg
+          path: minoseg.zip
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: jelszavas zip (shadow-parok)
+        if: always()
+        continue-on-error: true
+        env:
+          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
+        run: |
+          files=$(ls shadow_parok.json.gz 2>/dev/null || true)
+          if [ -n "$files" ]; then 7z a -tzip -mem=ZipCrypto -p"$ARTIFACT_PASSWORD" shadow-parok.zip $files >/dev/null; fi
+      - uses: actions/upload-artifact@v4       # a Gemini-árnyék bemenete (a shadow-ai job tölti le)
+        continue-on-error: true
+        timeout-minutes: 3
+        if: always() && hashFiles('shadow_parok.json.gz') != ''
+        with:
+          name: shadow-parok
+          path: shadow-parok.zip
+          retention-days: 2
+      # Next.js ISR újraépítés (opcionális): curl -X POST "$REVALIDATE_URL?secret=$REVALIDATE_SECRET"
+
+  # 2026-12-09: ÁRNYÉK-mérés (3 éjszaka) – Gemini-lépcső a hibrid jelöltkeresés után (scraper/shadow_ai.py, ai_cascade.py):
+  # a teljes lánc (jelölt → pontozó → Gemini vétó / előléptetés → csoportosítás lánc-őrrel) B2 és C2 változata. Az adatbázist
+  # NEM olvassa és nem írja; a Gemini-döntések a GitHub-gyorsítótárban (induláskor a kísérleti ágon már kifizetett 9335
+  # döntéssel – azokért nem fizet újra). Költség: éjjelente ≤ SHADOW_AI_MAX_USD, összesen ≤ SHADOW_AI_TOTAL_USD.
+  # Hiba esetén a futás sikeres marad (continue-on-error). Kikapcsolás: vars.SHADOW_AI = off.
+  shadow-ai:
+    needs: [gate, refresh]
+    if: always() && needs.gate.outputs.go == 'true' && vars.SHADOW_AI != 'off' && vars.SHADOW_CANDIDATES != 'off'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - id: dl
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with: { name: shadow-parok }
+      - name: bemenet kicsomagolása (a futtató-repóban jelszavas zip)
+        if: steps.dl.outcome == 'success' && hashFiles('shadow-parok.zip') != ''
+        env:
+          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
+        run: 7z x -y -p"$ARTIFACT_PASSWORD" shadow-parok.zip >/dev/null && ls -la shadow_parok.json.gz
+      - name: Gemini-döntések gyorsítótára
+        if: hashFiles('shadow_parok.json.gz') != ''
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/ai
+          key: ai-shadow-v1-${{ github.run_id }}
+          restore-keys: ai-shadow-v1-
+      - name: Árnyék – Gemini-lépcső (csak fájlból dolgozik, az adatbázishoz nem nyúl)
+        if: hashFiles('shadow_parok.json.gz') != ''
+        timeout-minutes: 35
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SHADOW_AI_MAX_USD: "0.25"
+          SHADOW_AI_TOTAL_USD: "1.00"
+          SHADOW_AI_WAIT_S: "1500"
+        run: python scraper/shadow_ai.py
+      - name: Árnyék-összesítő a napi jelentéshez (meta.shadow_ai_last; a Gemini működése nem változik)
+        if: always() && hashFiles('shadow_ai_osszesito.json') != ''
+        continue-on-error: true
+        run: python scraper/daily_report.py store-shadow shadow_ai_osszesito.json .cache/ai/ledger.jsonl
+      - name: Gemini-döntések mentése
+        if: always() && hashFiles('.cache/ai/decisions.jsonl') != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/ai
+          key: ai-shadow-v1-${{ github.run_id }}
+      - name: jelszavas zip (shadow-ai)
+        if: always()
+        continue-on-error: true
+        env:
+          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
+        run: |
+          files=$(ls shadow_ai_osszesito.json shadow_ai_valtozasok.csv .cache/ai/history.jsonl .cache/ai/ledger.jsonl 2>/dev/null || true)
+          if [ -n "$files" ]; then 7z a -tzip -mem=ZipCrypto -p"$ARTIFACT_PASSWORD" shadow-ai.zip $files >/dev/null; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        continue-on-error: true
+        with:
+          name: shadow-ai
+          path: shadow-ai.zip
+          if-no-files-found: ignore
+          include-hidden-files: true
+          retention-days: 14
+
+  # 2026-12-11: köztes napi jelentés, amikor a GitHub-boltok végeztek (a Pi és a rematch még futhat) – csak olvas
+  report-interim:
+    needs: [gate, scrape]
+    if: always() && needs.gate.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - run: python scraper/daily_report.py koztes
+
+  # 2026-12-11: napi pillanatkép (Analytics 2.0) + végleges napi jelentés a refresh, az árnyék és a health után
+  report-final:
+    needs: [gate, refresh, shadow-ai, health]
+    if: always() && needs.gate.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - name: Napi pillanatkép (analytics_snapshot; idempotens)
+        run: python scraper/analytics.py snapshot
+        env:
+          D1_PACE: "0.3"
+      - name: Végleges napi jelentés (daily_reports)
+        if: always()
+        run: python scraper/daily_report.py vegleges
+
+  # legvégül: állapot-ellenőrzés (adatbázis + weboldal); ha piros, a GitHub e-mailt küld
+  health:
+    needs: [gate, refresh]
+    if: always() && needs.gate.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - run: python scraper/health_check.py
+        env:
+          REFRESH_RESULT: ${{ needs.refresh.result }}   # 2026-12-09: hibás párosítás / frissítés = piros health
