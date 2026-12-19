@@ -1,0 +1,57 @@
+name: rebuild
+
+# Kézi indítás: Actions -> rebuild -> Run workflow. CSAK újraépítés a meglévő adatbázisból: összesítő, akciós lista,
+# adatverzió (termékoldalak + sitemap gyorsítótára), elmaradt ár-/készletfigyelő e-mailek, sitemap-ellenőrzés.
+# NINCS letöltés és NINCS termékpárosítás. A szakaszok külön is indíthatók (stages), bármelyik újraindítható.
+on:
+  workflow_dispatch:
+    inputs:
+      stages:
+        description: "Szakaszok vesszővel: summary,deals,version,alerts,sitemap"
+        type: string
+        default: "summary,deals,version,alerts,sitemap"
+      force:
+        description: "Éjszakai ablakban is fusson (01:30–10:30 UTC között alapból nem indul)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# ugyanaz a csoport, mint az éjszakai futásé: soha nem fut vele egyszerre (megvárja)
+concurrency:
+  group: airsofthunter-db
+  cancel-in-progress: false
+
+env:
+  PYTHONUNBUFFERED: "1"
+  D1_API_URL: ${{ vars.D1_API_URL }}
+  D1_API_TOKEN: ${{ secrets.D1_API_TOKEN }}
+
+jobs:
+  rebuild:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Időablak (az éjszakai futás 02:17 UTC-kor indul, a frissítése délelőtt ér véget)
+        if: ${{ !inputs.force }}
+        run: |
+          h=$(date -u +%H%M)
+          if [ "$h" -ge 0130 ] && [ "$h" -lt 1030 ]; then
+            echo "::error title=rebuild::az éjszakai futás ablakában (01:30–10:30 UTC) nem indul – force=true esetén igen"; exit 1
+          fi
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - name: Tesztek (hibás kód soha nem ír az adatbázisba)
+        run: python -m unittest discover -s scraper -q -b
+      - name: Újraépítés
+        run: python scraper/rebuild_only.py "${{ inputs.stages }}"
+        env:
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          BREVO_API_KEY: ${{ secrets.BREVO_API_KEY }}
+          MAIL_FROM: ${{ vars.MAIL_FROM }}

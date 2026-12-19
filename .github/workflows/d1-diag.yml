@@ -1,0 +1,26 @@
+name: d1-diag
+# D1-diagnosztika (csak olvas): táblaméretek, lekérdezési tervek és mért idők (scraper/d1_diag.py). Kézzel indítható.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: airsofthunter-db
+  cancel-in-progress: false
+env:
+  PYTHONUNBUFFERED: "1"
+  D1_API_URL: ${{ vars.D1_API_URL }}
+  D1_API_TOKEN: ${{ secrets.D1_API_TOKEN }}
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - run: python scraper/d1_diag.py

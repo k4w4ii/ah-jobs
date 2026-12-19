@@ -1,0 +1,24 @@
+name: matching-audit
+# Független párosítási audit adatkivonata (scraper/audit_export.py) – CSAK OLVASÁS: az adatbázisba nem ír, rematch-et és
+# letöltést nem indít, képet nem tölt le. A CSV-sorok a naplóba kerülnek („[f:<fájl>] …”).
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  PYTHONUNBUFFERED: "1"
+  D1_API_URL: ${{ vars.D1_API_URL }}
+  D1_API_TOKEN: ${{ secrets.D1_API_TOKEN }}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - run: python scraper/audit_export.py

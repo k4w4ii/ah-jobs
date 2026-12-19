@@ -1,0 +1,32 @@
+name: shop-scout
+# Új boltok kíméletes felderítése a Raspberry Pi-ről (scraper/shop_scout.py): robots.txt, sitemap, 2-3 termékoldal. Nem ment semmit.
+on:
+  workflow_dispatch:
+    inputs:
+      file:
+        description: "Bolt-lista (scraper/....txt)"
+        required: true
+        default: "scraper/uj_boltok_2026-12-07.txt"
+      where:
+        description: "pi = Raspberry Pi (magyar IP), github = GitHub-gép"
+        required: false
+        default: "pi"
+permissions:
+  contents: read
+env:
+  PYTHONUNBUFFERED: "1"
+jobs:
+  scout:
+    runs-on: ${{ inputs.where == 'github' && 'ubuntu-latest' || fromJSON('["self-hosted","ah-pi"]') }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - env:
+          LIST: ${{ inputs.file }}
+        run: |
+          case "$LIST" in (scraper/*.txt) ;; (*) echo "hibás fájl"; exit 1;; esac
+          python3 scraper/shop_scout.py --file "$LIST"
