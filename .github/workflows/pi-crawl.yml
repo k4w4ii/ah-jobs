@@ -1,0 +1,94 @@
+name: pi-crawl
+
+# Nappali letöltési körök a Raspberry Pi-n (2026-12-12), hogy a frissesség a nap minden órájában ~90% körül maradjon,
+# ne csak az éjszakai futás után. A Pi-boltok (runner.json pi=true, a bolt nem "runner": "github", nem megállapodásos)
+# egy folyamatban, boltonként egy szálon futnak (run_all --mode thread); a sorrend a legrégebben ellenőrzött elöl, így a
+# körök egymás után forgatják a katalógust. A párosítás a napi rematch-ben (MATCH_IN_SCRAPE=off).
+#  - Taiwangun: soha (megállapodásos bolt itt nem fut); 00:30–08:30 UTC között nem indul, és 00:30 előtt zárul (2026-12-18).
+#  - Ugyanabban a concurrency-csoportban, mint az éjszakai scrape-pi: soha nem fut kettő egyszerre.
+#  - Memória-őr: új bolt csak 250 MB szabad memória felett indul (tartalék az OS-nek és a Taiwangun-futtatónak).
+on:
+  # Fő indítás (2026-12-24): a Cloudflare Worker időzítője pontosan 08:40 / 13:40 / 18:40 UTC-kor (web/custom-worker.js).
+  # Ez a GitHub-ütemezés csak tartalék: a GitHub 2–7 órát késett (12-18…23), és kimarad, ha 5 órán belül már indult kör.
+  schedule:
+    - cron: "40 8 * * *"
+    - cron: "40 13 * * *"
+    - cron: "40 18 * * *"
+  workflow_dispatch:
+    inputs:
+      budget_min:
+        description: "körönkénti időkeret (perc)"
+        required: false
+        default: "270"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pi-letoltes
+  cancel-in-progress: false
+
+env:
+  D1_API_URL: ${{ vars.D1_API_URL }}
+  D1_API_TOKEN: ${{ secrets.D1_API_TOKEN }}
+
+jobs:
+  crawl:
+    if: vars.PI_CRAWL != 'off'
+    runs-on: [self-hosted, ah-pi]
+    timeout-minutes: 300
+    env:
+      MATCH_IN_SCRAPE: "off"
+      INFRA_TELEMETRY: "on"
+      D1_MAX_CONCURRENCY: "3"
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      # 2026-12-18: tiltósáv 00:30–08:30 UTC (az éjszakai scrape-pi 02:17-kor, a Taiwangun 01:03-kor indul). A várakozó
+      # (sorban álló) kör is itt, a TÉNYLEGES induláskor ellenőriz. Az időkeret legfeljebb a 00:30-ig hátralévő idő − 15 perc
+      # mentési tartalék: a futás a keret végén a megszokott módon menti az eredményt (nincs félbehagyott adatbázis-művelet).
+      - name: Időablak-őr
+        id: ablak
+        env:
+          BUDGET_IN: ${{ inputs.budget_min || '270' }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = "schedule" ]; then       # tartalék indítás: nyilvános futáslista, kulcs nélkül; hibánál a kör megy
+            since=$(date -u -d '-5 hours' +%Y-%m-%dT%H:%M:%SZ)
+            n=$(curl -sf -m 20 "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/pi-crawl.yml/runs?event=workflow_dispatch&per_page=5&created=%3E%3D$since" \
+                | python3 -c 'import json,sys; print(sum(r["conclusion"] != "cancelled" for r in json.load(sys.stdin)["workflow_runs"]))' || echo 0)
+            if [ "${n:-0}" -gt 0 ]; then echo "5 órán belül már indult nappali kör – a tartalék indítás kimarad"; exit 0; fi
+          fi
+          now=${NOW_UTC:-$(date -u +%H:%M)}
+          m=$((10#${now%%:*} * 60 + 10#${now##*:}))
+          if [ "$m" -ge 30 ] && [ "$m" -lt 510 ]; then
+            echo "00:30–08:30 UTC között nem indul nappali kör (most $now UTC; éjszakai kör / Taiwangun-ablak)"; exit 0
+          fi
+          left=$(( m >= 510 ? 1470 - m : 30 - m ))
+          budget=$(( left - 15 < BUDGET_IN ? left - 15 : BUDGET_IN ))
+          if [ "$budget" -lt 30 ]; then echo "00:30 UTC-ig már nem fér el érdemi kör (keret: $budget perc) – kihagyva"; exit 0; fi
+          echo "Nappali kör: $now UTC, időkeret $budget perc (00:30 UTC előtt zárul)"
+          echo "budget=$budget" >> "$GITHUB_OUTPUT"
+          echo "deadline=$(( ${NOW_EPOCH:-$(date -u +%s)} + budget * 60 ))" >> "$GITHUB_OUTPUT"
+          echo "go=1" >> "$GITHUB_OUTPUT"
+      - name: Pi-boltok, szálas mód
+        if: steps.ablak.outputs.go == '1'
+        env:
+          SCRAPE_BUDGET_MIN: ${{ steps.ablak.outputs.budget }}
+          SCRAPE_DEADLINE_EPOCH: ${{ steps.ablak.outputs.deadline }}
+        run: |
+          SHOPS=$(python3 - <<'PY'
+          import json
+          d = json.load(open("scraper/shops.json", encoding="utf-8"))
+          if not json.load(open("scraper/runner.json", encoding="utf-8")).get("pi"):
+              print("")
+          else:
+              print(",".join(k for k, v in d.items() if isinstance(v, dict) and v.get("enabled", True)
+                             and not v.get("agreement") and (v.get("runner") != "github" or v.get("pi_day"))))
+          PY
+          )
+          [ -n "$SHOPS" ] || { echo "nincs Pi-bolt"; exit 0; }
+          python3 scraper/run_all.py --mode thread --parallel 24 --min-free-mb 250 --only "$SHOPS"

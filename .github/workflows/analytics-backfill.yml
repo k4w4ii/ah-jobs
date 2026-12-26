@@ -1,0 +1,79 @@
+name: analytics-backfill
+# Analytics 2.0 egyszeri visszatöltése (kézzel indítható). 1) Csak olvasó mentés a statisztika meglévő tábláiról
+# (jelszavas 7z artifact, 30 nap); 2) az analytics_snapshot visszatöltése KIZÁRÓLAG hiteles forrásból (products.created_at,
+# offers.first_seen_at, scrape_runs, merge_log, catalog_fix_log, clicks, price_history) – meglévő sort nem ír felül, régi
+# táblát nem módosít, állapot-mutatót (pl. napi frissesség) nem talál ki: azok a napok „nincs mérés”-ként maradnak.
+# Webshop felé semmilyen kérést nem indít.
+on:
+  workflow_dispatch:
+    inputs:
+      backfill:
+        description: "Mentés után visszatöltés is (yes/no)"
+        required: false
+        default: "yes"
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: analytics-backfill
+  cancel-in-progress: false
+env:
+  PYTHONUNBUFFERED: "1"
+  D1_API_URL: ${{ vars.D1_API_URL }}
+  D1_API_TOKEN: ${{ secrets.D1_API_TOKEN }}
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - name: Nem fut-e éppen letöltés / rematch (D1-intenzív művelet mellett nem indul)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          busy=$(gh run list -R "$GITHUB_REPOSITORY" --status in_progress --json workflowName -q '[.[].workflowName] | map(select(. == "daily-scrape" or . == "agreement-scrape" or . == "rematch" or . == "rebuild" or . == "catalog-fix" or . == "d1-sql")) | join(",")')
+          queued=$(gh run list -R "$GITHUB_REPOSITORY" --status queued --json workflowName -q '[.[].workflowName] | map(select(. == "daily-scrape" or . == "agreement-scrape" or . == "rematch")) | join(",")')
+          if [ -n "$busy$queued" ]; then echo "::error::fut vagy várakozik: $busy $queued – a visszatöltés most nem indul"; exit 1; fi
+          h=$(date -u +%H); if [ "$h" -ge 0 ] && [ "$h" -lt 13 ]; then echo "::error::00–13 UTC között az éjszakai futás ideje – később indítsd"; exit 1; fi
+          echo "szabad: nincs futó letöltés / rematch"
+      - name: Mentés (csak olvas; alerts / feedback nélkül)
+        run: python scraper/analytics.py backup stats_backup.json.gz
+      - name: Mentés ellenőrzése (teljesség + visszaállíthatóság üres adatbázisba)
+        run: python scraper/analytics.py verify stats_backup.json.gz
+      - name: Jelszavas csomag
+        env:
+          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
+        run: |
+          test -n "$ARTIFACT_PASSWORD" || { echo "ARTIFACT_PASSWORD hiányzik – mentés nélkül nem töltünk vissza"; exit 1; }
+          7z a -mhe=on -p"$ARTIFACT_PASSWORD" stats-backup.7z stats_backup.json.gz >/dev/null && rm stats_backup.json.gz && ls -la stats-backup.7z
+      - name: jelszavas zip (stats-backup)
+        if: always()
+        continue-on-error: true
+        env:
+          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
+        run: |
+          files=$(ls stats-backup.7z 2>/dev/null || true)
+          if [ -n "$files" ]; then 7z a -tzip -mem=ZipCrypto -p"$ARTIFACT_PASSWORD" stats-backup.zip $files >/dev/null; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stats-backup
+          path: stats-backup.zip
+          retention-days: 30
+      - name: Visszatöltés (analytics_snapshot, csak hiányzó sorok)
+        if: inputs.backfill == 'yes'
+        env:
+          D1_PACE: "0.4"
+        run: python scraper/analytics.py backfill
+      - name: Történeti adat érintetlen (a mentéshez képest egy sor sem veszett el / változott)
+        if: inputs.backfill == 'yes'
+        run: |
+          7z x -y -p"$ARTIFACT_PASSWORD" stats-backup.7z >/dev/null
+          python scraper/analytics.py verify stats_backup.json.gz --after-backfill
+        env:
+          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}

@@ -1,0 +1,67 @@
+name: fegyver-fajta
+# 2026-12-24: mi maga a termék? A fegyverkategóriák egyenkénti átnézése Geminivel (scraper/ai_kind.py). Csak a saját ai_kind tábláját írja;
+# az oldalra a következő katalógusépítés (rebuild vagy éjszakai rematch) viszi ki. Kikapcsolás az oldalon: AI_KIND_APPLY=0 az összesítőnek.
+on:
+  workflow_dispatch:
+    inputs:
+      mod:
+        description: "meres (csak kérdez és kiír) | on (menti a döntést)"
+        type: string
+        default: "meres"
+      max_usd:
+        description: "Legfeljebb ennyi USD Gemini-költés"
+        type: string
+        default: "0.05"
+      proba:
+        description: "Próba ennyi terméken, mindkét modellel, közvetlen kérdéssel; csak kiír (0: nincs)"
+        type: string
+        default: "0"
+permissions:
+  contents: read
+concurrency:
+  group: fegyver-fajta
+  cancel-in-progress: false
+env:
+  PYTHONUNBUFFERED: "1"
+  D1_API_URL: ${{ vars.D1_API_URL }}
+  D1_API_TOKEN: ${{ secrets.D1_API_TOKEN }}
+jobs:
+  fajta:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - name: Tesztek (hibás kód soha nem ír az adatbázisba)
+        run: python -m unittest discover -s scraper -q -b
+      - name: Döntések gyorsítótára (függő kötegek, költségnapló)
+        if: ${{ inputs.proba == '0' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/fajta
+          key: ai-fajta-v1-${{ github.run_id }}
+          restore-keys: ai-fajta-v1-
+      - name: Fegyverfajták
+        timeout-minutes: 135
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          AI_KIND: ${{ inputs.mod }}
+          AI_KIND_USD: ${{ inputs.max_usd }}
+          SHADOW_AI_STORE: .cache/fajta
+          SHADOW_AI_TOTAL_USD: "1.00"
+          SHADOW_AI_WAIT_S: "3600"
+          PROBA: ${{ inputs.proba }}
+        run: |
+          if [ "$PROBA" != "0" ]; then python scraper/ai_kind.py proba "$PROBA"
+          else python scraper/ai_kind.py; fi
+      - name: Döntések mentése
+        if: always() && inputs.proba == '0' && hashFiles('.cache/fajta/batches.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/fajta
+          key: ai-fajta-v1-${{ github.run_id }}

@@ -1,0 +1,75 @@
+name: nem-airsoft
+# 2026-12-24: csak airsoft maradhat az oldalon (scraper/nem_airsoft.py). A napi lépés a rematch-ben fut; ez az első teljes átnézéshez,
+# a levételhez és a visszavonáshoz való.
+#   dontes:    a teljes katalógus eldöntése Geminivel – csak a saját product_airsoft táblába ír, az oldal nem változik
+#   alkalmaz:  a nem airsoft ajánlatok levétele mentéssel és letöltési tiltólistával (Gemini nélkül)
+#   visszavon: sel = koteg:nem-airsoft-ÉÉÉÉ-HH-NN | termek:ID[,ID] | ajanlat:ID[,ID] | kod:K | fajl:d1/nem_airsoft_vissza_….txt
+#   ujranez:   a levett termékek közül mi maradna a mai szabály szerint (Gemini, max_usd); csak listáz
+#   ujranez-ajanlat: ugyanez a termék nélküli letiltott ajánlatokra
+#   kezi:      sel = d1/nem_airsoft_kezi_….txt: kézzel átnézett döntések beírása, utána levétel
+on:
+  workflow_dispatch:
+    inputs:
+      mod:
+        description: "Művelet"
+        type: choice
+        options: [dontes, alkalmaz, visszavon, kezi, ujranez, ujranez-ajanlat]
+        default: dontes
+      max_usd:
+        description: "dontes, ujranez: legfeljebb ennyi USD"
+        type: string
+        default: "1.5"
+      sel:
+        description: "visszavon: mit; kezi: melyik fájl"
+        type: string
+        default: ""
+      ujra:
+        description: "dontes: a hiányosan feltett kérdések ismétlése is"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: nem-airsoft
+  cancel-in-progress: false
+env:
+  PYTHONUNBUFFERED: "1"
+  D1_API_URL: ${{ vars.D1_API_URL }}
+  D1_API_TOKEN: ${{ secrets.D1_API_TOKEN }}
+jobs:
+  fut:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - name: Tesztek (hibás kód soha nem ír az adatbázisba)
+        run: python -m unittest discover -s scraper -q -b
+      - if: inputs.mod == 'dontes'
+        run: python scraper/nem_airsoft.py teljes
+        env:
+          NEM_AIRSOFT: dontes
+          NEM_AIRSOFT_USD: ${{ inputs.max_usd }}
+          NEM_AIRSOFT_S: "5000"
+          NEM_AIRSOFT_UJRA: ${{ inputs.ujra && '1' || '0' }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      - if: startsWith(inputs.mod, 'ujranez')
+        run: python scraper/nem_airsoft.py "$MOD"
+        env:
+          MOD: ${{ inputs.mod }}
+          NEM_AIRSOFT_USD: ${{ inputs.max_usd }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      - if: inputs.mod == 'kezi'
+        env: { SEL: "${{ inputs.sel }}" }
+        run: python scraper/nem_airsoft.py kezi "$SEL"
+      - if: inputs.mod == 'alkalmaz' || inputs.mod == 'kezi'
+        run: python scraper/nem_airsoft.py
+        env: { NEM_AIRSOFT: "on" }
+      - if: inputs.mod == 'visszavon'
+        env: { SEL: "${{ inputs.sel }}" }
+        run: python scraper/nem_airsoft.py visszavon "$SEL"

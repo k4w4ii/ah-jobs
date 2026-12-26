@@ -1,0 +1,26 @@
+name: riasztas
+# 2026-12-16: az indulásfigyelő (Worker, web/lib/monitor.js) indítja, ha a napi futás / Taiwangun-futás / napi jelentés
+# elmaradt, késik, elakadt vagy sikertelen. Szándékosan PIROSAN zárul, így a GitHub meglévő hibaértesítője jelez.
+# Scrapert, adatbázis-műveletet NEM indít; titkot nem használ.
+on:
+  workflow_dispatch:
+    inputs:
+      uzenet:
+        description: "A figyelő által talált problémák kódjai"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  riasztas:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - env:
+          UZENET: ${{ inputs.uzenet }}
+        run: |
+          echo "::error title=AirsoftHunter indulásfigyelő::$UZENET"
+          echo "Részletek: /stats → Napi jelentések → figyelo_*"
+          exit 1
