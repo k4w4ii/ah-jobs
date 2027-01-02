@@ -1,0 +1,66 @@
+name: ai-merge
+# Gemini-hibrid korlátozott élesítés (scraper/ai_merge_live.py): állapot, azonnali leállítás / újraindítás, visszavonás.
+# Visszavonás után a weboldal frissül (rebuild: summary, deals, version): az eredeti termékoldalak és URL-ek újra élnek,
+# a gone_pages / redirects bejegyzésük törlődik. A visszavont párok tiltólistára kerülnek (merge_block).
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "status | stop (azonnali leállítás) | resume (leállítás feloldása) | rollback"
+        required: true
+        default: "status"
+        type: choice
+        options: [status, stop, resume, rollback]
+      select:
+        description: "rollback, szóközzel több is: all | batch:2026-12-20 | pair:12,13 | product:<termék-id>; vonalkódos összevonás: id-pair:479 | id-batch:2026-12-23 | id-all"
+        required: false
+        default: ""
+      rebuild:
+        description: "rollback után a weboldal újraépítése (summary, deals, version)"
+        required: false
+        default: true
+        type: boolean
+permissions:
+  contents: read
+concurrency:
+  group: airsofthunter-db
+  cancel-in-progress: false
+env:
+  PYTHONUNBUFFERED: "1"
+  D1_API_URL: ${{ vars.D1_API_URL }}
+  D1_API_TOKEN: ${{ secrets.D1_API_TOKEN }}
+  AI_MERGE: ${{ vars.AI_MERGE || 'dry' }}
+jobs:
+  ai-merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - name: Tesztek (hibás kód soha nem ír az adatbázisba)
+        if: ${{ inputs.mode == 'rollback' }}
+        run: python -m unittest discover -s scraper -q -b
+      - if: ${{ inputs.mode != 'rollback' }}
+        env:
+          MODE: ${{ inputs.mode }}
+        run: python scraper/ai_merge_live.py "$MODE" "kézi (workflow)"
+      - if: ${{ inputs.mode == 'rollback' }}
+        env:
+          SEL: ${{ inputs.select }}
+        run: |
+          [ -n "$SEL" ] || { echo "::error::a rollback kijelölése kötelező (all | batch:… | pair:… | product:… | id-pair:… | id-batch:… | id-all)"; exit 1; }
+          for s in $SEL; do
+            case "$s" in
+              id-*) python scraper/id_merge.py rollback "${s#id-}" ;;      # vonalkódos / nagyker-cikkszámos összevonás (id_merge tábla)
+              *) python scraper/ai_merge_live.py rollback "$s" ;;
+            esac
+          done
+      - if: ${{ inputs.mode == 'rollback' && inputs.rebuild }}
+        run: python scraper/rebuild_only.py summary,deals,version
+      - if: ${{ inputs.mode == 'rollback' }}
+        run: python scraper/ai_merge_live.py status

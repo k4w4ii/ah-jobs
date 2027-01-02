@@ -1,0 +1,92 @@
+name: gemini-masodik
+# 2026-12-23 (tulajdonosi kérés): második Gemini-kör – azonos termék minden boltja egy ajánlat alá (scraper/ai_verify.py).
+# Csak kérdez és a döntéseket az ai_verified táblába írja; ajánlatot nem mozgat. Az összevonást a rematch végzi (G2_MERGE).
+# Itt a közös kódú párok, az azonos nevű ikrek és a fegyverpárok futnak (gyors, hibrid jelöltkeresés nélkül); az első kör névpárjai a
+# gemini-kor / daily-scrape jobban csatlakoznak. A harmadik kör a vitás párokat páronként dönti el.
+on:
+  workflow_dispatch:
+    inputs:
+      max_usd:
+        description: "Csoportos második kör (régi): legfeljebb ennyi USD (0: kimarad)"
+        type: string
+        default: "0"
+      g3_usd:
+        description: "Páronkénti kör (ai_judge.py): legfeljebb ennyi USD (0: kimarad)"
+        type: string
+        default: "0.30"
+      proba:
+        description: "Harmadik kör próbája ennyi páron: csak kiírja a döntést, nem ment (0: nincs)"
+        type: string
+        default: "0"
+      lap:
+        description: "Lapellenőrzés próbája ennyi több boltos lapon: csak kiírja, melyik ajánlat lóg ki (0: nincs)"
+        type: string
+        default: "0"
+      think:
+        description: "Harmadik kör: gondolkodási szint (low | medium | high)"
+        type: string
+        default: "low"
+permissions:
+  contents: read
+# a próba csak olvas és kiír: nem kell az adatbázist író feladatok sorában várnia, és a döntések gyorsítótárát sem menti
+concurrency:
+  group: ${{ (inputs.proba != '0' || inputs.lap != '0') && 'ai-judge-proba' || 'airsofthunter-db' }}
+  cancel-in-progress: false
+env:
+  PYTHONUNBUFFERED: "1"
+  D1_API_URL: ${{ vars.D1_API_URL }}
+  D1_API_TOKEN: ${{ secrets.D1_API_TOKEN }}
+jobs:
+  masodik:
+    runs-on: ubuntu-latest
+    timeout-minutes: 130
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - name: Tesztek (hibás kód soha nem ír az adatbázisba)
+        run: python -m unittest discover -s scraper -q -b
+      - name: Gemini-döntések gyorsítótára
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/ai
+          key: ai-shadow-v1-${{ github.run_id }}
+          restore-keys: ai-shadow-v1-
+      - name: Második Gemini-kör (közös kódú párok)
+        if: ${{ inputs.max_usd != '0' && inputs.proba == '0' && inputs.lap == '0' }}
+        timeout-minutes: 110
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          G2_MAX_USD: ${{ inputs.max_usd }}
+          SHADOW_AI_TOTAL_USD: "15.30"
+          SHADOW_AI_WAIT_S: "5400"
+        run: python scraper/ai_verify.py
+      # 2026-12-24: ahol a második kör nemet vagy bizonytalant mondott, pedig a nevek erősen egyeznek (scraper/ai_judge.py)
+      - name: Harmadik kör (páronként)
+        if: ${{ !cancelled() && inputs.lap == '0' && (inputs.g3_usd != '0' || inputs.proba != '0') }}
+        timeout-minutes: 110
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          G3_MAX_USD: ${{ inputs.g3_usd }}
+          G3_THINK: ${{ inputs.think }}
+          SHADOW_AI_TOTAL_USD: "15.30"
+          SHADOW_AI_WAIT_S: "5400"
+          PROBA: ${{ inputs.proba }}
+        run: if [ "$PROBA" != "0" ]; then python scraper/ai_judge.py proba "$PROBA"; else python scraper/ai_judge.py; fi
+      - name: Lapellenőrzés próbája (csak kiír)
+        if: ${{ !cancelled() && inputs.lap != '0' }}
+        timeout-minutes: 60
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          LAP: ${{ inputs.lap }}
+        run: python scraper/ai_page.py proba "$LAP"
+      - name: Gemini-döntések mentése
+        if: always() && inputs.proba == '0' && inputs.lap == '0' && hashFiles('.cache/ai/decisions.jsonl') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/ai
+          key: ai-shadow-v1-${{ github.run_id }}

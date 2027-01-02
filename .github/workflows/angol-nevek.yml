@@ -1,0 +1,73 @@
+name: angol-nevek
+# 2026-12-24: angol terméknév ott, ahol a név idegen szavakkal maradt (scraper/name_en.py). Jobb név az olvasónak, és ugyanaz a termék
+# két nyelven is összeérhet. A régi név a name_en táblában marad; visszavonás: mod=visszavon.
+on:
+  workflow_dispatch:
+    inputs:
+      mod:
+        description: "meres (csak kérdez és kiír) | on (ír) | visszavon"
+        type: string
+        default: "meres"
+      max_usd:
+        description: "Legfeljebb ennyi USD Gemini-költés"
+        type: string
+        default: "0.05"
+      model:
+        description: "Gemini-modell"
+        type: string
+        default: "gemini-3.1-flash-lite"
+      proba:
+        description: "Próba ennyi néven, közvetlen kérdéssel; csak kiír (0: nincs)"
+        type: string
+        default: "0"
+permissions:
+  contents: read
+concurrency:
+  group: ${{ inputs.proba != '0' && 'angol-nevek-proba' || 'airsofthunter-db' }}
+  cancel-in-progress: false
+env:
+  PYTHONUNBUFFERED: "1"
+  D1_API_URL: ${{ vars.D1_API_URL }}
+  D1_API_TOKEN: ${{ secrets.D1_API_TOKEN }}
+jobs:
+  nevek:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - name: Tesztek (hibás kód soha nem ír az adatbázisba)
+        run: python -m unittest discover -s scraper -q -b
+      - name: Gemini-döntések gyorsítótára
+        if: ${{ inputs.proba == '0' && inputs.mod != 'visszavon' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/ai
+          key: ai-shadow-v1-${{ github.run_id }}
+          restore-keys: ai-shadow-v1-
+      - name: Angol nevek
+        timeout-minutes: 100
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          NAME_EN: ${{ inputs.mod }}
+          NAME_EN_MAX_USD: ${{ inputs.max_usd }}
+          NAME_EN_MODEL: ${{ inputs.model }}
+          SHADOW_AI_TOTAL_USD: "15.30"
+          SHADOW_AI_WAIT_S: "5400"
+          PROBA: ${{ inputs.proba }}
+          MOD: ${{ inputs.mod }}
+        run: |
+          if [ "$PROBA" != "0" ]; then python scraper/name_en.py proba "$PROBA"
+          elif [ "$MOD" = "visszavon" ]; then python scraper/name_en.py visszavon
+          else python scraper/name_en.py; fi
+      - name: Gemini-döntések mentése
+        if: always() && inputs.proba == '0' && inputs.mod != 'visszavon' && hashFiles('.cache/ai/decisions.jsonl') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/ai
+          key: ai-shadow-v1-${{ github.run_id }}

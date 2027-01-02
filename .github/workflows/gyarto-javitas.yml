@@ -1,0 +1,47 @@
+name: gyarto-javitas
+# 2026-12-24: a rossz vagy hiányzó gyártójú termékek javítása a boltok márkamezője szerint (scraper/maker_fix.py). A napi lépés a
+# rematch-ben fut (MAKER_FIX); ez a kézi próba, az első teljes javítás és a visszavonás.
+#   meres:     csak kiírja, mi változna
+#   on:        javít (mentés: maker_fix_log, maker_fix_codes)
+#   visszavon: sel = köteg neve (gyarto-ÉÉÉÉ-HH-NN) vagy termékazonosítók vesszővel
+on:
+  workflow_dispatch:
+    inputs:
+      mod:
+        description: "Művelet"
+        type: choice
+        options: [meres, "on", visszavon]
+        default: meres
+      sel:
+        description: "visszavon: mit"
+        type: string
+        default: ""
+permissions:
+  contents: read
+concurrency:
+  group: airsofthunter-db
+  cancel-in-progress: false
+env:
+  PYTHONUNBUFFERED: "1"
+  D1_API_URL: ${{ vars.D1_API_URL }}
+  D1_API_TOKEN: ${{ secrets.D1_API_TOKEN }}
+jobs:
+  fut:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - name: Tesztek (hibás kód soha nem ír az adatbázisba)
+        run: python -m unittest discover -s scraper -q -b
+      - if: inputs.mod != 'visszavon'
+        env: { MOD: "${{ inputs.mod }}" }
+        run: python scraper/maker_fix.py "$MOD"
+      - if: inputs.mod == 'visszavon'
+        env: { SEL: "${{ inputs.sel }}" }
+        run: python scraper/maker_fix.py visszavon "$SEL"

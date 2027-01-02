@@ -1,0 +1,41 @@
+name: gsc
+# Search Console → D1 napi összesítők (üzleti dashboard). Csak olvas a GSC-ből; OAuth: secrets.GSC_OAUTH_JSON.
+# Hiányzó / érvénytelen OAuth esetén a futás piros. Visszatöltés (kb. 16 hónap, egyszer): Run workflow → backfill.
+on:
+  schedule:
+    - cron: "37 6 * * *"
+  workflow_dispatch:
+    inputs:
+      backfill:
+        description: "Teljes visszatöltés (kb. 16 hónap)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: airsofthunter-gsc
+  cancel-in-progress: false
+
+env:
+  PYTHONUNBUFFERED: "1"
+  D1_API_URL: ${{ vars.D1_API_URL }}
+  D1_API_TOKEN: ${{ secrets.D1_API_TOKEN }}
+
+jobs:
+  gsc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - env:
+          GSC_OAUTH_JSON: ${{ secrets.GSC_OAUTH_JSON }}
+          BACKFILL: ${{ inputs.backfill && '--backfill' || '' }}
+        run: python scraper/gsc.py $BACKFILL

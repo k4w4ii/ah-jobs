@@ -1,0 +1,78 @@
+name: pi-maint
+
+# Raspberry Pi karbantartás (2026-12-12, tulajdonosi jóváhagyással): grafikus asztal és bizonyítottan szükségtelen
+# szolgáltatások leállítása – konfigurációmentéssel és visszaállítással. SSH, hálózat (NetworkManager, wpa_supplicant),
+# runner-szolgáltatások, Raspberry Pi Connect, avahi (gépnév-feloldás), cron és ZRAM: érintetlen.
+#  - apply:    mentés (~/ah-pi-backup/<idő>/), majd: alapcél multi-user.target, lightdm leáll; bluetooth, udisks2 ki;
+#              rpcbind / nfs-blkmap csak ha nincs NFS-csatolás.
+#  - rollback: a legutóbbi mentés szerinti alapcél és szolgáltatás-állapot visszaállítása.
+#  - status:   csak kiírja az állapotot.
+# 00:00–08:00 UTC között és futó letöltés közben nem fut (Taiwangun-ablak, éjszakai kör). Jelszó nélküli sudo kell.
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "apply | rollback | status"
+        required: true
+        default: "status"
+
+permissions:
+  contents: read
+
+jobs:
+  maint:
+    runs-on: [self-hosted, ah-pi]
+    timeout-minutes: 15
+    steps:
+      - name: Őr
+        run: |
+          h=$(date -u +%H)
+          if [ "$h" -lt 8 ]; then echo "00:00–08:00 UTC között nem fut"; exit 1; fi
+          if pgrep -f "run_shop.py|run_all.py" >/dev/null; then echo "letöltés fut – nem fut"; exit 1; fi
+          sudo -n true 2>/dev/null || { echo "NINCS jelszó nélküli sudo – a karbantartás nem végezhető el innen"; exit 1; }
+      - name: Karbantartás
+        env:
+          ACTION: ${{ inputs.action }}
+        run: |
+          set -u
+          SVC="bluetooth.service udisks2.service"
+          NFS="rpcbind.service rpcbind.socket nfs-blkmap.service"
+          KEEP="ssh.service NetworkManager.service wpa_supplicant.service cron.service avahi-daemon.service"
+          B="$HOME/ah-pi-backup"
+          state() {
+            echo "alapcél: $(systemctl get-default)"
+            for s in lightdm.service $SVC $NFS $KEEP; do
+              printf '%-26s %-9s %s\n' "$s" "$(systemctl is-enabled "$s" 2>/dev/null || true)" "$(systemctl is-active "$s" 2>/dev/null || true)"
+            done
+            systemctl list-units --type=service --state=running --no-legend --plain | grep -c "actions.runner" | sed 's/^/runner-szolgáltatás fut: /'
+            free -m | sed -n 2,3p
+          }
+          case "$ACTION" in
+            status) state ;;
+            apply)
+              D="$B/$(date -u +%Y%m%dT%H%M%SZ)"; mkdir -p "$D"
+              systemctl get-default > "$D/default.target"
+              for s in lightdm.service $SVC $NFS; do
+                echo "$s $(systemctl is-enabled "$s" 2>/dev/null || echo none) $(systemctl is-active "$s" 2>/dev/null || echo none)" >> "$D/services.txt"
+              done
+              echo "mentés: $D"; cat "$D/default.target" "$D/services.txt"
+              echo "== előtte"; state
+              sudo -n systemctl set-default multi-user.target
+              sudo -n systemctl disable --now $SVC || true
+              if grep -qE ' nfs4? ' /proc/mounts; then echo "NFS-csatolás van – rpcbind / nfs marad"; else sudo -n systemctl disable --now $NFS || true; fi
+              sudo -n systemctl stop lightdm.service || true
+              sleep 5
+              echo "== utána"; state
+              for s in $KEEP; do systemctl is-active --quiet "$s" || { echo "HIBA: $s nem fut"; }; done
+              ;;
+            rollback)
+              D=$(ls -1d "$B"/*/ 2>/dev/null | tail -1); [ -n "$D" ] || { echo "nincs mentés"; exit 1; }
+              echo "visszaállítás: $D"
+              sudo -n systemctl set-default "$(cat "$D/default.target")"
+              while read -r s en act; do
+                case "$en" in enabled) sudo -n systemctl enable "$s" || true ;; esac
+                case "$act" in active) sudo -n systemctl start "$s" || true ;; esac
+              done < "$D/services.txt"
+              state ;;
+            *) echo "ismeretlen művelet"; exit 1 ;;
+          esac

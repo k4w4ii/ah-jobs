@@ -1,0 +1,19 @@
+name: seo-check
+# Csak olvasó SEO-diagnosztika az élő oldalon (scraper/seo_check.py): robots.txt, sitemapek, mintaoldalak indexelhetősége.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  seo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - run: python scraper/seo_check.py

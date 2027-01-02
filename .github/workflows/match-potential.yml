@@ -1,0 +1,48 @@
+name: match-potential
+
+# Csak olvasó elemzés: mennyivel nőhetne a több boltban kapható termékek száma (scraper/match_potential.py).
+on:
+  workflow_dispatch:
+    inputs:
+      fuzzy:
+        description: "Közeli név küszöb (0–1)"
+        required: false
+        default: "0.95"
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: "1"
+  D1_API_URL: ${{ vars.D1_API_URL }}
+  D1_API_TOKEN: ${{ secrets.D1_API_TOKEN }}
+
+jobs:
+  potential:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - run: python scraper/match_potential.py
+        env:
+          FUZZY: ${{ inputs.fuzzy }}
+          PRINT_CSV: "1"
+      - name: jelszavas zip (osszevonas-jeloltek)
+        if: always()
+        continue-on-error: true
+        env:
+          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
+        run: |
+          files=$(ls osszevonas_jeloltek.csv 2>/dev/null || true)
+          if [ -n "$files" ]; then 7z a -tzip -mem=ZipCrypto -p"$ARTIFACT_PASSWORD" osszevonas-jeloltek.zip $files >/dev/null; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: osszevonas-jeloltek
+          path: osszevonas-jeloltek.zip
+          retention-days: 7

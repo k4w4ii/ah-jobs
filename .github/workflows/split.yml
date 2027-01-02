@@ -1,0 +1,34 @@
+name: split
+# Rossz összevonás visszacsinálása (scraper/split_merge.py), utána újrapárosítás és weboldal-frissítés.
+on:
+  workflow_dispatch:
+    inputs:
+      products:
+        description: "Termék azonosító(k) vagy webcím(ek), vesszővel (a termékoldal címének /p/ utáni része)"
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: airsofthunter-db
+  cancel-in-progress: false
+env:
+  PYTHONUNBUFFERED: "1"
+  D1_API_URL: ${{ vars.D1_API_URL }}
+  D1_API_TOKEN: ${{ secrets.D1_API_TOKEN }}
+jobs:
+  split:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - env:
+          ITEMS: ${{ inputs.products }}
+        run: python scraper/split_merge.py "$ITEMS"
+      - run: python -m unittest discover -s scraper -q -b
+      - run: python scraper/rematch.py

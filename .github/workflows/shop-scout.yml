@@ -1,0 +1,47 @@
+name: shop-scout
+# Új boltok kíméletes felderítése a Raspberry Pi-ről (scraper/shop_scout.py): robots.txt, sitemap, 2-3 termékoldal. Nem ment semmit.
+on:
+  workflow_dispatch:
+    inputs:
+      file:
+        description: "Bolt-lista (scraper/....txt)"
+        required: true
+        default: "scraper/uj_boltok_2026-12-07.txt"
+      where:
+        description: "pi = Raspberry Pi (magyar IP), github = GitHub-gép"
+        required: false
+        default: "pi"
+      mode:
+        description: "felderites = shop_scout; ertekeles = shop_eval (feltételek is); proba = shop_probe (éles letöltő kód, ≤25 oldal/bolt, mentés nélkül); feltetelek = a felhasználási feltételek botokra vonatkozó részei; keszlet = a készletjelzés szövege"
+        required: false
+        default: "felderites"
+      shops:
+        description: "proba módban: boltok vesszővel (shops.json kulcs)"
+        required: false
+        default: ""
+permissions:
+  contents: read
+env:
+  PYTHONUNBUFFERED: "1"
+jobs:
+  scout:
+    runs-on: ${{ inputs.where == 'github' && 'ubuntu-latest' || fromJSON('["self-hosted","ah-pi"]') }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - env:
+          LIST: ${{ inputs.file }}
+          MODE: ${{ inputs.mode || 'felderites' }}
+          SHOPS: ${{ inputs.shops }}
+        run: |
+          case "$SHOPS" in (*[!a-z0-9,-]*) echo "hibás boltlista"; exit 1;; esac
+          if [ "$MODE" = "proba" ]; then exec python3 scraper/shop_probe.py "$SHOPS" 25; fi
+          if [ "$MODE" = "feltetelek" ]; then exec python3 scraper/shop_probe.py "$SHOPS" 1 feltetelek; fi
+          if [ "$MODE" = "keszlet" ]; then exec python3 scraper/shop_probe.py "$SHOPS" 1 keszlet; fi
+          case "$LIST" in (scraper/*.txt) ;; (*) echo "hibás fájl"; exit 1;; esac
+          if [ "$MODE" = "ertekeles" ]; then exec python3 scraper/shop_eval.py "$LIST"; fi
+          python3 scraper/shop_scout.py --file "$LIST"

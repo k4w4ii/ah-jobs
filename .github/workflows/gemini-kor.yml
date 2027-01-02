@@ -1,0 +1,158 @@
+name: gemini-kor
+# 2026-12-23 (tulajdonosi kérés): a teljes Gemini-hibrid párosítási kör soron kívül, letöltés és e-mail nélkül:
+# rematch (új márkák + a már sorban álló összevonások) → hibrid jelöltkeresés → Gemini → sorba állítás.
+# A sorba állított párokat a következő rematch hajtja végre; a napi összevonási keret (≤1000) itt is érvényes.
+on:
+  workflow_dispatch:
+    inputs:
+      rematch:
+        description: "Az elején újrapárosítás (új márkák, sorban álló összevonások) és a weboldal frissítése"
+        type: boolean
+        default: true
+      max_usd:
+        description: "Első kör (név + ár): legfeljebb ennyi USD"
+        type: string
+        default: "0.5"
+      g2_usd:
+        description: "Páronkénti kör (címek, kódok, árak): legfeljebb ennyi USD"
+        type: string
+        default: "1"
+      lap_usd:
+        description: "Lapellenőrzés az új és megváltozott lapokon: legfeljebb ennyi USD (0: kimarad)"
+        type: string
+        default: "0"
+      id_max:
+        description: "Kódos és páronként igazolt összevonás: legfeljebb ennyi ebben a futásban (éjjel: 3000)"
+        type: string
+        default: "3000"
+permissions:
+  contents: read
+concurrency:
+  group: airsofthunter-db
+  cancel-in-progress: false
+env:
+  PYTHONUNBUFFERED: "1"
+  D1_API_URL: ${{ vars.D1_API_URL }}
+  D1_API_TOKEN: ${{ secrets.D1_API_TOKEN }}
+jobs:
+  kor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - name: Tesztek (hibás kód soha nem ír az adatbázisba)
+        run: python -m unittest discover -s scraper -q -b
+      - name: Újrapárosítás
+        if: ${{ inputs.rematch }}
+        timeout-minutes: 180          # 2026-12-24 (volt: 120): 3000 összevonással az összesítőig 113 perc kellett, az akciók és az adatverzió kimaradt
+        run: python scraper/rematch.py
+        env:
+          AI_MERGE: ${{ vars.AI_MERGE || 'dry' }}
+          ID_MERGE: "on"
+          G2_MERGE: "on"              # második Gemini-kör összevonásai: off | meres | on
+          ID_MERGE_MAX: ${{ inputs.id_max }}
+          MAKER_FIX: "on"             # a termék gyártója a boltok márkamezője szerint
+          AI_PAGE: "on"               # a lapellenőrzés szerint más árucikk ajánlata leválik
+          NEM_AIRSOFT: "on"           # az itt létrejövő új termékeket is ellenőrizni kell, mielőtt kikerülnek az oldalra
+          NEM_AIRSOFT_USD: "0.2"
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          RULE_GATE: ${{ vars.RULE_GATE || 'dry' }}
+          D1_PACE: "0.3"
+          D1_TRACE: "1"
+      # az első és a páronkénti kör lépései: ha mindkettő kerete 0, kimaradnak (csak lapellenőrzés)
+      - name: Modell és csomag-gyorsítótár
+        if: ${{ inputs.max_usd != '0' || inputs.g2_usd != '0' }}
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.cache/huggingface
+          key: e5-deps-v1-py312-st331
+      - name: e5 vektor-gyorsítótár
+        if: ${{ inputs.max_usd != '0' || inputs.g2_usd != '0' }}
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/e5
+          key: e5-names-v1-${{ github.run_id }}
+          restore-keys: e5-names-v1-
+      - name: Hibrid jelöltkeresés (csak olvas)
+        if: ${{ inputs.max_usd != '0' || inputs.g2_usd != '0' }}
+        timeout-minutes: 60
+        env:
+          E5_CACHE: .cache/e5/names.npz
+          HYBRID_K: "4"
+          HYBRID_BUDGET_S: "2400"
+          SHADOW_C2_MIN: "0.45"
+          SHADOW_C2_MAX: "60000"
+        run: |
+          python -m venv /tmp/e5 && /tmp/e5/bin/pip install -q --upgrade pip
+          /tmp/e5/bin/pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          /tmp/e5/bin/pip install -q "sentence-transformers==3.3.1"
+          /tmp/e5/bin/python scraper/shadow_candidates.py
+      - name: e5 vektorok mentése
+        if: always() && hashFiles('.cache/e5/names.npz') != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/e5
+          key: e5-names-v1-${{ github.run_id }}
+      # 2026-12-24: az újrapárosítás időtúllépése után ez a lépés kimaradt, a lapellenőrzés viszont elindult: üres tárral dolgozott, és a végén
+      # az üres tár került volna a kifizetett döntések helyére. Ezért: a tár mindig betöltődik, és betöltés nélkül semmi nem kérdez és nem ment.
+      - name: Gemini-döntések gyorsítótára
+        id: tar
+        if: ${{ !cancelled() }}
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/ai
+          key: ai-shadow-v1-${{ github.run_id }}
+          restore-keys: ai-shadow-v1-
+      - name: Gemini-lépcső
+        if: ${{ !failure() && inputs.max_usd != '0' }}
+        timeout-minutes: 100
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SHADOW_AI_MAX_USD: ${{ inputs.max_usd }}
+          SHADOW_AI_TOTAL_USD: "15.30"
+          SHADOW_C2_PAID: "on"
+          SHADOW_AI_WAIT_S: "5400"
+        run: python scraper/shadow_ai.py
+      - name: Sorba állítás (szigorú szűrők)
+        if: hashFiles('ai_promote_jeloltek.json') != ''
+        timeout-minutes: 15
+        env:
+          AI_MERGE: ${{ vars.AI_MERGE || 'dry' }}
+          AI_MERGE_CHAIN: "on"
+          AI_MERGE_C2: "meres"
+        run: python scraper/ai_merge_live.py queue ai_promote_jeloltek.json
+      - name: Páronkénti Gemini-kör (azonos termék minden boltja egy ajánlat alá; csak döntéseket ír)
+        if: ${{ !cancelled() && hashFiles('shadow_parok.json.gz') != '' }}
+        timeout-minutes: 100
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          G3_MAX_USD: ${{ inputs.g2_usd }}
+          SHADOW_AI_TOTAL_USD: "15.30"
+          SHADOW_AI_WAIT_S: "5400"
+        run: python scraper/ai_judge.py shadow_parok.json.gz
+      - name: Lapellenőrzés (valóban ugyanazt árulják-e a boltok egy terméklapon; csak döntéseket ír)
+        if: ${{ !cancelled() && inputs.lap_usd != '0' && steps.tar.outputs.cache-matched-key != '' }}
+        timeout-minutes: 90
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          AI_PAGE_USD: ${{ inputs.lap_usd }}
+          SHADOW_AI_TOTAL_USD: "15.30"
+          SHADOW_AI_WAIT_S: "4800"
+        run: python scraper/ai_page.py
+      - name: Gemini-döntések mentése
+        if: always() && steps.tar.outputs.cache-matched-key != '' && hashFiles('.cache/ai/decisions.jsonl') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/ai
+          key: ai-shadow-v1-${{ github.run_id }}

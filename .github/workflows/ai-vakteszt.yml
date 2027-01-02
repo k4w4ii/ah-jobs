@@ -1,0 +1,58 @@
+name: ai-vakteszt
+# 2026-12-16: Gemini-árnyék 300 páros emberi vaktesztmintája a MÁR TÁROLT döntésekből (scraper/shadow_blind.py).
+# Gemini-hívás NINCS (API-kulcs nem kerül a jobba). Bemenet: a legutóbbi befejezett daily-scrape shadow-parok artefaktuma
+# + a Gemini-döntések gyorsítótára. Kimenet: D1 meta b2_vakteszt (vakfájl) és b2_vakteszt_dontesek (külön).
+# A naplóba csak darabszám kerül. Csak kézi indítás.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Csak számol, nem ír a D1-be"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  PYTHONUNBUFFERED: "1"
+  D1_API_URL: ${{ vars.D1_API_URL }}
+  D1_API_TOKEN: ${{ secrets.D1_API_TOKEN }}
+
+jobs:
+  vakteszt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - id: run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/daily-scrape.yml/runs?status=completed&per_page=10" -q '.workflow_runs[].id' | while read r; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$r/artifacts" -q '.artifacts[]|select(.name=="shadow-parok" and .expired==false)|.id' | grep -q . && { echo $r; break; } || true; done)
+          echo "id=$id" >> "$GITHUB_OUTPUT"; echo "forrás futás: $id"
+      - uses: actions/download-artifact@v4
+        with: { name: shadow-parok, run-id: "${{ steps.run.outputs.id }}", github-token: "${{ github.token }}" }
+      - env:
+          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
+        run: |
+          if [ -f shadow-parok.zip ]; then 7z x -y -p"$ARTIFACT_PASSWORD" shadow-parok.zip >/dev/null; fi
+          ls -la shadow_parok.json.gz
+      - uses: actions/cache/restore@v4
+        with:
+          path: .cache/ai
+          key: ai-shadow-v1-${{ github.run_id }}
+          restore-keys: ai-shadow-v1-
+      - env:
+          SHADOW_AI_IN: shadow_parok.json.gz
+          SHADOW_AI_STORE: .cache/ai
+          DRY: ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: cd scraper && SHADOW_AI_IN=../shadow_parok.json.gz SHADOW_AI_STORE=../.cache/ai python shadow_blind.py $DRY

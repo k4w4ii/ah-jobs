@@ -1,0 +1,64 @@
+name: pi-bench
+
+# Raspberry Pi rendszer-audit és crawling-benchmark (scraper/pi_bench.py) – csak kézi indítás.
+#  - Webshop / Taiwangun felé egyetlen kérés sem megy: a benchmark helyi szerveren, szintetikus oldalakon fut.
+#  - Rendszerbeállítást nem módosít (csak olvas: /proc, /sys, vcgencmd, systemctl list-*).
+#  - 00:00–08:00 UTC között nem indul: a Taiwangun-ablak (01:00–05:00 UTC) és az éjszakai letöltés védelme.
+#  - A részletes eredmény a D1 meta táblájába kerül (pi_bench_*); a nyilvános naplóba csak rövid összegzés.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "sys | bench | soak | catalog | all"
+        required: true
+        default: "all"
+      levels:
+        description: "párhuzamos boltok szintjei (bench)"
+        required: false
+        default: "1,2,4,6,8,12,16,24,32"
+      soak_shops:
+        description: "boltok száma a tartós próbán"
+        required: false
+        default: "24"
+      soak_minutes:
+        description: "tartós próba hossza (perc)"
+        required: false
+        default: "30"
+
+permissions:
+  contents: read
+
+env:
+  D1_API_URL: ${{ vars.D1_API_URL }}
+  D1_API_TOKEN: ${{ secrets.D1_API_TOKEN }}
+
+jobs:
+  bench:
+    runs-on: [self-hosted, ah-pi]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - name: kódcsomag kicsomagolása
+        env:
+          BUNDLE_KEY: ${{ secrets.BUNDLE_KEY }}
+        run: gpg --batch --quiet --yes --pinentry-mode loopback --passphrase "$BUNDLE_KEY" -d bundle.tgz.gpg | tar xz
+      - name: Időablak-őr (Taiwangun és éjszakai letöltés védelme)
+        run: |
+          h=$(date -u +%H)
+          if [ "$h" -lt 8 ]; then echo "00:00–08:00 UTC között nem fut (Taiwangun-ablak / éjszakai letöltés)"; exit 1; fi
+          if pgrep -f "run_shop.py taiwangun|run_all.py" >/dev/null; then echo "letöltés fut a gépen – nem indul"; exit 1; fi
+      - name: Rendszer-audit (csak olvas)
+        if: inputs.mode == 'sys' || inputs.mode == 'all'
+        run: python3 scraper/pi_bench.py sys --d1-key pi_bench_sys
+      - name: Crawling-benchmark (szintetikus oldalak, helyi szerver)
+        if: inputs.mode == 'bench' || inputs.mode == 'all'
+        timeout-minutes: 60
+        run: python3 scraper/pi_bench.py bench --levels "${{ inputs.levels }}" --pages 40 --delay 0.5 --latency 0.3:1.2 --d1-key pi_bench_bench
+      - name: Katalógus betöltése (a párosító memóriaigénye; csak olvas a D1-ből)
+        if: inputs.mode == 'catalog' || inputs.mode == 'all'
+        timeout-minutes: 20
+        run: python3 scraper/pi_bench.py catalog --d1-key pi_bench_catalog
+      - name: Tartós stabilitási próba
+        if: inputs.mode == 'soak' || inputs.mode == 'all'
+        timeout-minutes: 50
+        run: python3 scraper/pi_bench.py soak --shops "${{ inputs.soak_shops }}" --minutes "${{ inputs.soak_minutes }}" --delay 2.0 --latency 0.3:1.2 --d1-key pi_bench_soak
